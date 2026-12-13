@@ -2467,6 +2467,15 @@ Nutze die verfügbaren Tools um alle nötigen Informationen zu sammeln. Gib am E
       },
     ];
 
+    // Sonnet für Update-Task oder komplexe Werkzeugkombis (Verfügbarkeit und
+    // Terminvorschlag), Haiku sonst. Sonnet 5.5 nimmt keinen temperature-Wert
+    // mehr an, Haiku 4.5 schon, deshalb steht das Modell hier einmal fest.
+    const aiModell = (isUpdateTask ||
+        (activeTools.includes('availability') &&
+          activeTools.includes('appointment_suggestion')))
+      ? "claude-sonnet-5-5"
+      : "claude-haiku-4-5-20251001";
+
     let finalText = "";
     let iterations = 0;
 
@@ -2483,9 +2492,9 @@ Nutze die verfügbaren Tools um alle nötigen Informationen zu sammeln. Gib am E
             "anthropic-version": "2023-06-01",
           },
           body: JSON.stringify({
-            model: (isUpdateTask || (activeTools.includes('availability') && activeTools.includes('appointment_suggestion'))) ? "claude-sonnet-5-5" : "claude-haiku-4-5-20251001", // Sonnet für Update-Task oder komplexe Tool-Kombis (Verfügbarkeit+Termine), Haiku sonst
+            model: aiModell,
             max_tokens: 1024,
-            temperature: 0.5,
+            ...(aiModell.startsWith("claude-haiku") ? { temperature: 0.5 } : {}),
             tools,
             messages,
             system: "Du bist ein Assistent für einen Fotografen. Du schreibst professionelle, freundliche E-Mails auf Deutsch. Sammle zuerst alle nötigen Informationen über die Tools, dann schreibe die E-Mail.",
@@ -2990,7 +2999,6 @@ Fehlt dir eine Angabe, formuliere die Mail so, dass sie ohne diese Angabe auskom
         body: JSON.stringify({
           model: "claude-sonnet-5-5",
           max_tokens: 1500,
-          temperature: 0.5,
           system: systemPrompt,
           messages: [{ role: "user", content: nutzerNachricht }],
         }),
