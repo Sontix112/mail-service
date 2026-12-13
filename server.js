@@ -2483,7 +2483,7 @@ Nutze die verfügbaren Tools um alle nötigen Informationen zu sammeln. Gib am E
             "anthropic-version": "2023-06-01",
           },
           body: JSON.stringify({
-            model: (isUpdateTask || (activeTools.includes('availability') && activeTools.includes('appointment_suggestion'))) ? "claude-sonnet-4-5" : "claude-haiku-4-5-20251001", // Sonnet für Update-Task oder komplexe Tool-Kombis (Verfügbarkeit+Termine), Haiku sonst
+            model: (isUpdateTask || (activeTools.includes('availability') && activeTools.includes('appointment_suggestion'))) ? "claude-sonnet-5-5" : "claude-haiku-4-5-20251001", // Sonnet für Update-Task oder komplexe Tool-Kombis (Verfügbarkeit+Termine), Haiku sonst
             max_tokens: 1024,
             temperature: 0.5,
             tools,
@@ -2988,7 +2988,7 @@ Fehlt dir eine Angabe, formuliere die Mail so, dass sie ohne diese Angabe auskom
           "anthropic-version": "2023-06-01",
         },
         body: JSON.stringify({
-          model: "claude-sonnet-4-5",
+          model: "claude-sonnet-5-5",
           max_tokens: 1500,
           temperature: 0.5,
           system: systemPrompt,
