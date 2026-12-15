@@ -2593,6 +2593,10 @@ app.post("/ai-compose-new", async (req, res) => {
     );
     const { data: userData, error: userErr } = await supabaseUser.auth.getUser();
     if (userErr || !userData?.user) {
+      // Ohne diese Zeile bricht der Endpunkt stumm ab und im Protokoll steht
+      // nur die Anfrage, nicht der Grund.
+      console.error("ai-compose-new: Nutzer nicht bestaetigt:",
+                    userErr?.message ?? "keine Nutzerdaten");
       return res.status(401).json({ error: "Invalid user", detail: userErr?.message ?? null });
     }
     const user_id = userData.user.id;
