@@ -9,6 +9,7 @@ import { supabaseAdmin, supabaseAsUser } from "./lib/supabase.js";
 import { emailDomain, normalizeEmail } from "./lib/util.js";
 import { decryptPassword, encryptPassword } from "./lib/crypto.js";
 import { portalRouter } from "./routes/portal.js";
+import { receiptsRouter } from "./routes/receipts.js";
 
 dotenv.config();
 
@@ -3248,6 +3249,7 @@ app.post('/activate-mail-action', async (req, res) => {
 
 // Kundenportal: eigener Router, siehe routes/portal.js
 app.use(portalRouter);
+app.use(receiptsRouter);
 
 
 app.listen(PORT, () => {
