@@ -98,3 +98,255 @@ receiptsRouter.post("/receipts", async (req, res) => {
     return res.status(500).json({ error: e?.message ?? String(e) });
   }
 });
+
+// ── Auswertung der Belegbilder ───────────────────────────────────────────────
+// Ein Beleg wird fotografiert und soll sich selbst ausfuellen. Der Nutzer soll
+// dabei nicht warten: Der Aufruf nimmt die offenen Belege entgegen, antwortet
+// sofort und arbeitet sie danach nacheinander ab. Die App sieht den Fortschritt
+// am Status, indem sie die Liste neu laedt.
+//
+// Nacheinander und nicht gleichzeitig: Mehrere Bilder parallel an die KI zu
+// schicken spart kaum Zeit, kostet aber Gleichzeitigkeit beim Anbieter und
+// macht Fehler schwerer zuzuordnen.
+
+// Auf einem Kassenbon geht es um Zahlen. Ein falsch gelesener Betrag faellt
+// spaeter keinem auf und landet in der Buchhaltung, deshalb hier das groessere
+// Modell und nicht Haiku.
+const BELEG_MODELL = "claude-sonnet-5-5";
+
+// Hoechstens so viele Belege pro Aufruf, damit ein Lauf ueberschaubar bleibt.
+const MAX_PRO_LAUF = 10;
+
+// Nach so vielen Minuten gilt ein Beleg, der auf "in_arbeit" steht, als
+// liegengeblieben: dann wurde der Dienst mitten im Lauf beendet.
+const STECKENGEBLIEBEN_MINUTEN = 10;
+
+// Nach so vielen Fehlversuchen wird ein Beleg nicht mehr automatisch probiert.
+const MAX_VERSUCHE = 3;
+
+const BILD_TYPEN = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+
+let belegLaufAktiv = false;
+
+const BELEG_PROMPT = `Du liest einen Kaufbeleg, eine Quittung oder eine Rechnung.
+
+Gib ausschliesslich ein JSON-Objekt zurueck, ohne Text davor oder danach, mit genau diesen Feldern:
+
+{
+  "haendler": string|null,        // Name des Geschaefts oder Dienstleisters
+  "beleg_datum": string|null,     // Datum des Belegs als YYYY-MM-DD
+  "betrag_brutto": number|null,   // Endbetrag inklusive Steuer
+  "betrag_netto": number|null,    // Betrag ohne Steuer
+  "mwst_betrag": number|null,     // ausgewiesene Steuer in Euro
+  "mwst_satz": number|null,       // Steuersatz in Prozent, etwa 19 oder 7
+  "waehrung": string|null,        // dreistellig, etwa EUR
+  "belegnummer": string|null,     // Rechnungs- oder Bonnummer
+  "zahlungsart": string|null,     // bar, Karte, Ueberweisung, PayPal
+  "beschreibung": string|null     // ein kurzer Satz, was gekauft wurde
+}
+
+Regeln:
+Zahlen als Zahl, nicht als Text, mit Punkt als Dezimaltrennzeichen und ohne Waehrungszeichen.
+Was nicht sicher lesbar ist, bleibt null. Rate nicht und rechne nichts hoch.
+Stehen mehrere Steuersaetze auf dem Beleg, nimm den Satz mit dem groessten Anteil am Betrag.
+Ist auf dem Bild kein Beleg zu erkennen, gib alle Felder als null zurueck.`;
+
+async function belegAuswerten(beleg) {
+  // Das Bild liegt im privaten Bucket. Der Dienst holt es mit dem
+  // Admin-Schluessel, die App bekommt es nie als Datei zu sehen.
+  const { data: datei, error: ladeFehler } = await supabaseAdmin
+    .storage
+    .from("receipts")
+    .download(beleg.file_path);
+
+  if (ladeFehler || !datei) {
+    throw new Error(`Datei nicht lesbar: ${ladeFehler?.message ?? "unbekannt"}`);
+  }
+
+  const mime = beleg.mime_type || "image/jpeg";
+  const base64 = Buffer.from(await datei.arrayBuffer()).toString("base64");
+
+  // Bilder und PDF gehen unterschiedlich an die KI.
+  let inhalt;
+  if (BILD_TYPEN.includes(mime)) {
+    inhalt = { type: "image", source: { type: "base64", media_type: mime, data: base64 } };
+  } else if (mime === "application/pdf") {
+    inhalt = { type: "document", source: { type: "base64", media_type: "application/pdf", data: base64 } };
+  } else {
+    // HEIC vom iPhone landet hier. Lieber ehrlich abbrechen als ein Format
+    // schicken, das die KI nicht annimmt.
+    throw new Error(`Dateityp wird nicht unterstuetzt: ${mime}`);
+  }
+
+  const antwort = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": process.env.ANTHROPIC_API_KEY,
+      "anthropic-version": "2023-06-01",
+    },
+    body: JSON.stringify({
+      model: BELEG_MODELL,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: [inhalt, { type: "text", text: BELEG_PROMPT }] }],
+    }),
+  });
+
+  const daten = await antwort.json();
+
+  if (!antwort.ok) {
+    throw new Error(`KI abgelehnt (${antwort.status}): ${daten?.error?.message ?? "kein Grund genannt"}`);
+  }
+
+  const text = daten?.content?.[0]?.text?.trim() ?? "";
+  if (!text) throw new Error("KI hat nichts zurueckgegeben");
+
+  // Manche Antworten kommen in einem Codeblock. Den Teil zwischen der ersten
+  // geschweiften Klammer und der letzten nehmen, dann faellt das Drumherum weg.
+  const von = text.indexOf("{");
+  const bis = text.lastIndexOf("}");
+  if (von < 0 || bis < 0) throw new Error(`Antwort ist kein JSON: ${text.slice(0, 120)}`);
+
+  return JSON.parse(text.slice(von, bis + 1));
+}
+
+function alsZahl(wert) {
+  if (wert === null || wert === undefined || wert === "") return null;
+  const zahl = typeof wert === "number" ? wert : Number(String(wert).replace(",", "."));
+  return Number.isFinite(zahl) ? zahl : null;
+}
+
+function alsText(wert) {
+  if (wert === null || wert === undefined) return null;
+  const text = String(wert).trim();
+  return text === "" ? null : text;
+}
+
+function alsDatum(wert) {
+  const text = alsText(wert);
+  if (!text) return null;
+  // Nur ein echtes Datum durchlassen. Alles andere wuerde die Spalte ablehnen
+  // und den ganzen Beleg scheitern lassen.
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : null;
+}
+
+async function belegeAbarbeiten(userId) {
+  if (belegLaufAktiv) {
+    console.log("receipts: Lauf laeuft bereits, dieser Aufruf wird uebersprungen");
+    return;
+  }
+  belegLaufAktiv = true;
+
+  try {
+    const grenze = new Date(Date.now() - STECKENGEBLIEBEN_MINUTEN * 60 * 1000).toISOString();
+
+    let abfrage = supabaseAdmin
+      .from("receipts")
+      .select("id, user_id, file_path, mime_type, status, versuche, in_arbeit_seit")
+      .lt("versuche", MAX_VERSUCHE)
+      .or(`status.eq.neu,and(status.eq.in_arbeit,in_arbeit_seit.lt.${grenze})`)
+      .order("created_at", { ascending: true })
+      .limit(MAX_PRO_LAUF);
+
+    if (userId) abfrage = abfrage.eq("user_id", userId);
+
+    const { data: offene, error: leseFehler } = await abfrage;
+
+    if (leseFehler) {
+      console.error("receipts: offene Belege nicht lesbar:", leseFehler.message);
+      return;
+    }
+
+    for (const beleg of offene ?? []) {
+      await supabaseAdmin
+        .from("receipts")
+        .update({
+          status: "in_arbeit",
+          in_arbeit_seit: new Date().toISOString(),
+          versuche: (beleg.versuche ?? 0) + 1,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", beleg.id);
+
+      try {
+        const gelesen = await belegAuswerten(beleg);
+
+        await supabaseAdmin
+          .from("receipts")
+          .update({
+            haendler: alsText(gelesen.haendler),
+            beleg_datum: alsDatum(gelesen.beleg_datum),
+            betrag_brutto: alsZahl(gelesen.betrag_brutto),
+            betrag_netto: alsZahl(gelesen.betrag_netto),
+            mwst_betrag: alsZahl(gelesen.mwst_betrag),
+            mwst_satz: alsZahl(gelesen.mwst_satz),
+            waehrung: alsText(gelesen.waehrung) ?? "EUR",
+            belegnummer: alsText(gelesen.belegnummer),
+            zahlungsart: alsText(gelesen.zahlungsart),
+            beschreibung: alsText(gelesen.beschreibung),
+            status: "fertig",
+            ai_fehler: null,
+            verarbeitet_at: new Date().toISOString(),
+            in_arbeit_seit: null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", beleg.id);
+
+        console.log(`receipts: Beleg ${beleg.id} ausgewertet`);
+      } catch (e) {
+        const grund = e?.message ?? String(e);
+        console.error(`receipts: Beleg ${beleg.id} fehlgeschlagen:`, grund);
+
+        await supabaseAdmin
+          .from("receipts")
+          .update({
+            status: "fehler",
+            ai_fehler: grund.slice(0, 500),
+            in_arbeit_seit: null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", beleg.id);
+      }
+    }
+  } finally {
+    belegLaufAktiv = false;
+  }
+}
+
+// Zwei Aufrufer, ein Weg: die App nach dem Hochladen (mit jwt, nur eigene
+// Belege) und der Cron als Netz (mit Geheimnis, alle Nutzer).
+receiptsRouter.post("/process-receipts", async (req, res) => {
+  try {
+    const secret = req.headers["x-cron-secret"];
+    let userId = null;
+
+    if (secret) {
+      if (secret !== process.env.CRON_SECRET) {
+        return res.status(401).json({ error: "unauthorized" });
+      }
+    } else {
+      const { jwt } = req.body || {};
+      if (!jwt) return res.status(400).json({ error: "missing_jwt" });
+
+      const { data: userData, error: userErr } = await supabaseAsUser(jwt).auth.getUser();
+      if (userErr || !userData?.user) {
+        console.error("process-receipts: Nutzer abgelehnt:", userErr?.message ?? "kein Nutzer");
+        return res.status(401).json({ error: "invalid_user" });
+      }
+      userId = userData.user.id;
+    }
+
+    // Erst antworten, dann arbeiten. Die App soll nicht auf die KI warten.
+    res.json({ ok: true, gestartet: true });
+
+    // Bewusst ohne await: der Lauf laeuft weiter, nachdem die Antwort raus ist.
+    belegeAbarbeiten(userId).catch((e) => {
+      console.error("receipts: Lauf abgebrochen:", e?.message ?? String(e));
+    });
+  } catch (e) {
+    console.error("process-receipts: unerwarteter Fehler:", e?.message ?? String(e));
+    if (!res.headersSent) {
+      return res.status(500).json({ error: e?.message ?? String(e) });
+    }
+  }
+});
