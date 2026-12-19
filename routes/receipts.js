@@ -79,6 +79,20 @@ receiptsRouter.post("/receipts", async (req, res) => {
       nachPfad.set(eintrag.path, eintrag.error ? "" : (eintrag.signedUrl ?? ""));
     }
 
+    // Posten in einer Anfrage fuer alle Belege, nicht eine pro Zeile.
+    const { data: postenZeilen } = await supabaseAdmin
+      .from("receipt_items")
+      .select("receipt_id, pos, bezeichnung, brutto, mwst_satz, mwst_betrag")
+      .in("receipt_id", belege.map((b) => b.id))
+      .order("pos", { ascending: true });
+
+    const postenNachBeleg = new Map();
+    for (const zeile of postenZeilen ?? []) {
+      const liste = postenNachBeleg.get(zeile.receipt_id) ?? [];
+      liste.push(zeile);
+      postenNachBeleg.set(zeile.receipt_id, liste);
+    }
+
     const ergebnis = belege.map((b) => ({
       id: b.id,
       file_path: b.file_path,
@@ -90,6 +104,17 @@ receiptsRouter.post("/receipts", async (req, res) => {
       groesse_text: b.groesse_text ?? "",
       job_id: b.job_id ?? "",
       bild_url: nachPfad.get(b.file_path) ?? "",
+      betrag_brutto: b.betrag_brutto,
+      mwst_text: b.mwst_text ?? "",
+      posten_brutto_text: b.posten_brutto_text ?? "",
+      posten_mwst_text: b.posten_mwst_text ?? "",
+      summe_weicht_ab: b.summe_weicht_ab ?? false,
+      beschreibung: b.beschreibung ?? "",
+      belegnummer: b.belegnummer ?? "",
+      zahlungsart: b.zahlungsart ?? "",
+      beleg_datum: b.beleg_datum ?? "",
+      ai_fehler: b.ai_fehler ?? "",
+      posten: postenNachBeleg.get(b.id) ?? [],
     }));
 
     return res.json({ ok: true, receipts: ergebnis });
@@ -142,14 +167,25 @@ Gib ausschliesslich ein JSON-Objekt zurueck, ohne Text davor oder danach, mit ge
   "waehrung": string|null,        // dreistellig, etwa EUR
   "belegnummer": string|null,     // Rechnungs- oder Bonnummer
   "zahlungsart": string|null,     // bar, Karte, Ueberweisung, PayPal
-  "beschreibung": string|null     // ein kurzer Satz, was gekauft wurde
+  "beschreibung": string|null,    // eine kurze Bezeichnung, was gekauft wurde
+  "posten": [                     // eine Zeile je Steuersatz, nicht je Artikel
+    {
+      "bezeichnung": string|null, // kurz, worum es in dieser Zeile geht
+      "brutto": number|null,      // Summe dieser Zeile inklusive Steuer
+      "mwst_satz": number|null,   // Steuersatz in Prozent
+      "mwst_betrag": number|null  // Steuer dieser Zeile in Euro
+    }
+  ]
 }
 
 Regeln:
 Zahlen als Zahl, nicht als Text, mit Punkt als Dezimaltrennzeichen und ohne Waehrungszeichen.
 Was nicht sicher lesbar ist, bleibt null. Rate nicht und rechne nichts hoch.
-Stehen mehrere Steuersaetze auf dem Beleg, nimm den Satz mit dem groessten Anteil am Betrag.
-Ist auf dem Bild kein Beleg zu erkennen, gib alle Felder als null zurueck.`;
+Stehen mehrere Steuersaetze auf dem Beleg, nimm fuer "mwst_satz" den Satz mit dem groessten Anteil am Betrag.
+Fasse die Artikel in "posten" nach Steuersatz zusammen: pro Steuersatz genau eine Zeile, nicht eine Zeile pro Artikel.
+Die Bezeichnung einer Zeile beschreibt in wenigen Worten, was darin steckt, etwa "Buerobedarf" oder "Lebensmittel".
+Gibt der Beleg keinen Steuersatz her, gib eine einzige Zeile mit dem Endbetrag und null als Satz zurueck.
+Ist auf dem Bild kein Beleg zu erkennen, gib alle Felder als null und "posten" als leere Liste zurueck.`;
 
 async function belegAuswerten(beleg) {
   // Das Bild liegt im privaten Bucket. Der Dienst holt es mit dem
@@ -292,7 +328,36 @@ async function belegeAbarbeiten(userId) {
           })
           .eq("id", beleg.id);
 
-        console.log(`receipts: Beleg ${beleg.id} ausgewertet`);
+        // Die Posten werden ersetzt, nicht ergaenzt: ein zweiter Lauf ueber
+        // denselben Beleg soll die Liste nicht verdoppeln.
+        await supabaseAdmin.from("receipt_items").delete().eq("receipt_id", beleg.id);
+
+        const posten = Array.isArray(gelesen.posten) ? gelesen.posten : [];
+        const zeilen = posten
+          .map((zeile, i) => ({
+            receipt_id: beleg.id,
+            user_id: beleg.user_id,
+            pos: i + 1,
+            bezeichnung: alsText(zeile?.bezeichnung),
+            brutto: alsZahl(zeile?.brutto),
+            mwst_satz: alsZahl(zeile?.mwst_satz),
+            mwst_betrag: alsZahl(zeile?.mwst_betrag),
+          }))
+          .filter((zeile) => zeile.brutto !== null || zeile.bezeichnung !== null);
+
+        if (zeilen.length > 0) {
+          const { error: postenFehler } = await supabaseAdmin
+            .from("receipt_items")
+            .insert(zeilen);
+
+          // Ein Fehler hier soll den Beleg nicht auf "fehler" setzen: die
+          // Kopfdaten stehen schon, und die Posten lassen sich nachtragen.
+          if (postenFehler) {
+            console.error(`receipts: Posten zu ${beleg.id} nicht gespeichert:`, postenFehler.message);
+          }
+        }
+
+        console.log(`receipts: Beleg ${beleg.id} ausgewertet, ${zeilen.length} Posten`);
       } catch (e) {
         const grund = e?.message ?? String(e);
         console.error(`receipts: Beleg ${beleg.id} fehlgeschlagen:`, grund);
