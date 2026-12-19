@@ -124,6 +124,54 @@ receiptsRouter.post("/receipts", async (req, res) => {
   }
 });
 
+// ── Adresse eines einzelnen Belegbilds ───────────────────────────────────────
+// Die Liste in der App kommt direkt aus der Datenbank, damit sie sich von
+// selbst aktualisiert. Bilder gibt es dort keine. Die Detailansicht holt die
+// Adresse deshalb einzeln, wenn sie geoeffnet wird.
+receiptsRouter.post("/receipt-url", async (req, res) => {
+  try {
+    const { jwt, receipt_id } = req.body || {};
+
+    if (!jwt || !receipt_id) {
+      return res.status(400).json({ error: "missing_fields" });
+    }
+
+    const { data: userData, error: userErr } = await supabaseAsUser(jwt).auth.getUser();
+    if (userErr || !userData?.user) {
+      console.error("receipt-url: Nutzer abgelehnt:", userErr?.message ?? "kein Nutzer");
+      return res.status(401).json({ error: "invalid_user" });
+    }
+
+    // Der Beleg muss dem Nutzer gehoeren. Der Admin-Client umgeht die
+    // Zeilensicherheit, deshalb steht die Pruefung hier ausdruecklich.
+    const { data: beleg, error: leseFehler } = await supabaseAdmin
+      .from("receipts")
+      .select("id, user_id, file_path")
+      .eq("id", receipt_id)
+      .eq("user_id", userData.user.id)
+      .maybeSingle();
+
+    if (leseFehler || !beleg) {
+      return res.status(404).json({ error: "not_found" });
+    }
+
+    const { data: adresse, error: signFehler } = await supabaseAdmin
+      .storage
+      .from("receipts")
+      .createSignedUrl(beleg.file_path, GUELTIG_SEKUNDEN);
+
+    if (signFehler) {
+      console.error("receipt-url: Adresse fehlgeschlagen:", signFehler.message);
+      return res.status(500).json({ error: "sign_failed" });
+    }
+
+    return res.json({ ok: true, bild_url: adresse?.signedUrl ?? "" });
+  } catch (e) {
+    console.error("receipt-url: unerwarteter Fehler:", e?.message ?? String(e));
+    return res.status(500).json({ error: e?.message ?? String(e) });
+  }
+});
+
 // ── Auswertung der Belegbilder ───────────────────────────────────────────────
 // Ein Beleg wird fotografiert und soll sich selbst ausfuellen. Der Nutzer soll
 // dabei nicht warten: Der Aufruf nimmt die offenen Belege entgegen, antwortet
