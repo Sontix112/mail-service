@@ -271,7 +271,7 @@ async function belegAuswerten(beleg) {
     },
     body: JSON.stringify({
       model: BELEG_MODELL,
-      max_tokens: 1024,
+      max_tokens: 2048,
       messages: [{ role: "user", content: [inhalt, { type: "text", text: BELEG_PROMPT }] }],
     }),
   });
@@ -282,11 +282,29 @@ async function belegAuswerten(beleg) {
     throw new Error(`KI abgelehnt (${antwort.status}): ${daten?.error?.message ?? "kein Grund genannt"}`);
   }
 
-  const text = daten?.content?.[0]?.text?.trim() ?? "";
-  if (!text) throw new Error("KI hat nichts zurueckgegeben");
+  // Die Antwort kann aus mehreren Bloecken bestehen und muss nicht mit Text
+  // anfangen. Darum alle Textbloecke einsammeln statt nur den ersten zu nehmen.
+  const text = (Array.isArray(daten?.content) ? daten.content : [])
+    .filter((block) => block?.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("")
+    .trim();
+
+  if (!text) {
+    // Ohne Text wissen wir sonst nicht, woran es lag. Grund und Anfang der
+    // Rohantwort gehen deshalb mit in den Fehler.
+    const grund = daten?.stop_reason ?? "kein Grund genannt";
+    const roh = JSON.stringify(daten ?? {}).slice(0, 200);
+    throw new Error(`KI hat keinen Text geliefert (${grund}): ${roh}`);
+  }
 
   // Manche Antworten kommen in einem Codeblock. Den Teil zwischen der ersten
   // geschweiften Klammer und der letzten nehmen, dann faellt das Drumherum weg.
+  // Reicht das Antwortfenster nicht, bricht die Antwort mitten im JSON ab.
+  if (daten?.stop_reason === "max_tokens") {
+    throw new Error("Antwort war zu lang und wurde abgeschnitten");
+  }
+
   const von = text.indexOf("{");
   const bis = text.lastIndexOf("}");
   if (von < 0 || bis < 0) throw new Error(`Antwort ist kein JSON: ${text.slice(0, 120)}`);
