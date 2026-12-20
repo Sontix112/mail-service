@@ -446,6 +446,134 @@ async function belegeAbarbeiten(userId) {
 
 // Zwei Aufrufer, ein Weg: die App nach dem Hochladen (mit jwt, nur eigene
 // Belege) und der Cron als Netz (mit Geheimnis, alle Nutzer).
+// Loeschen heisst: Zeile weg und Bild weg. Bliebe das Bild im Speicher
+// liegen, wuerde der Storage-Trigger daraus spaeter wieder einen Beleg bauen.
+// Die Posten haengen per Cascade an der Zeile und gehen von selbst mit.
+receiptsRouter.post("/delete-receipt", async (req, res) => {
+  try {
+    const { jwt, receipt_id } = req.body || {};
+
+    if (!jwt || !receipt_id) {
+      return res.status(400).json({ error: "missing_fields" });
+    }
+
+    const { data: userData, error: userErr } = await supabaseAsUser(jwt).auth.getUser();
+    if (userErr || !userData?.user) {
+      console.error("delete-receipt: Nutzer abgelehnt:", userErr?.message ?? "kein Nutzer");
+      return res.status(401).json({ error: "invalid_user" });
+    }
+
+    const userId = userData.user.id;
+
+    const { data: beleg, error: leseFehler } = await supabaseAdmin
+      .from("receipts")
+      .select("id, file_path")
+      .eq("id", receipt_id)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (leseFehler || !beleg) {
+      return res.status(404).json({ error: "not_found" });
+    }
+
+    // Erst das Bild. Schlaegt das fehl, bleibt die Zeile stehen und der
+    // Nutzer sieht den Beleg weiterhin, statt eine Leiche im Speicher zu haben.
+    if (beleg.file_path) {
+      const { error: dateiFehler } = await supabaseAdmin
+        .storage
+        .from("receipts")
+        .remove([beleg.file_path]);
+
+      if (dateiFehler) {
+        console.error("delete-receipt: Bild nicht geloescht:", dateiFehler.message);
+        return res.status(500).json({ error: "file_delete_failed" });
+      }
+    }
+
+    const { error: zeileFehler } = await supabaseAdmin
+      .from("receipts")
+      .delete()
+      .eq("id", receipt_id)
+      .eq("user_id", userId);
+
+    if (zeileFehler) {
+      console.error("delete-receipt: Zeile nicht geloescht:", zeileFehler.message);
+      return res.status(500).json({ error: "row_delete_failed" });
+    }
+
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error("delete-receipt: unerwarteter Fehler:", e?.message ?? String(e));
+    return res.status(500).json({ error: e?.message ?? String(e) });
+  }
+});
+
+// Ein Beleg, dessen Auswertung gescheitert ist, soll sich mit einem Griff
+// wiederholen lassen. Zuruecksetzen und neu anstossen gehoeren zusammen,
+// deshalb steht beides hier und nicht halb in der App.
+receiptsRouter.post("/retry-receipt", async (req, res) => {
+  try {
+    const { jwt, receipt_id } = req.body || {};
+
+    if (!jwt || !receipt_id) {
+      return res.status(400).json({ error: "missing_fields" });
+    }
+
+    const { data: userData, error: userErr } = await supabaseAsUser(jwt).auth.getUser();
+    if (userErr || !userData?.user) {
+      console.error("retry-receipt: Nutzer abgelehnt:", userErr?.message ?? "kein Nutzer");
+      return res.status(401).json({ error: "invalid_user" });
+    }
+
+    const userId = userData.user.id;
+
+    // Nur der eigene Beleg, und nur ein gescheiterter. Einen laufenden Beleg
+    // zurueckzusetzen wuerde ihn doppelt auswerten.
+    const { data: beleg, error: leseFehler } = await supabaseAdmin
+      .from("receipts")
+      .select("id, status")
+      .eq("id", receipt_id)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (leseFehler || !beleg) {
+      return res.status(404).json({ error: "not_found" });
+    }
+
+    if (beleg.status !== "fehler") {
+      return res.status(409).json({ error: "nicht_fehlerhaft" });
+    }
+
+    const { error: schreibFehler } = await supabaseAdmin
+      .from("receipts")
+      .update({
+        status: "neu",
+        ai_fehler: null,
+        versuche: 0,
+        in_arbeit_seit: null,
+      })
+      .eq("id", receipt_id)
+      .eq("user_id", userId);
+
+    if (schreibFehler) {
+      console.error("retry-receipt: Zuruecksetzen fehlgeschlagen:", schreibFehler.message);
+      return res.status(500).json({ error: "reset_failed" });
+    }
+
+    res.json({ ok: true });
+
+    // Bewusst ohne await: der Lauf arbeitet weiter, nachdem die Antwort raus ist.
+    belegeAbarbeiten(userId).catch((e) => {
+      console.error("receipts: Lauf abgebrochen:", e?.message ?? String(e));
+    });
+  } catch (e) {
+    console.error("retry-receipt: unerwarteter Fehler:", e?.message ?? String(e));
+    if (!res.headersSent) {
+      return res.status(500).json({ error: e?.message ?? String(e) });
+    }
+  }
+});
+
 receiptsRouter.post("/process-receipts", async (req, res) => {
   try {
     const secret = req.headers["x-cron-secret"];
